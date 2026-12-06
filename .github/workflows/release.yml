@@ -21,12 +21,30 @@ jobs:
           $pointer = $assembly.GetType('Pointer')
           $flags = [Reflection.BindingFlags]'Static,NonPublic'
           Add-Type -AssemblyName System.Drawing
-          Add-Type @'
+          Add-Type -ReferencedAssemblies System.Drawing @'
           using System;
           using System.Runtime.InteropServices;
+          using System.Drawing;
           public class NativeCursorTest {
               [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr instance, IntPtr id);
               [DllImport("user32.dll")] public static extern IntPtr GetCursorFrameInfo(IntPtr cursor, int reserved, int step, out int rate, out int steps);
+              [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int w, int h, int frame, IntPtr brush, int flags);
+              public static void CheckTransparency(IntPtr cursor, int size) {
+                  using (Bitmap screen = new Bitmap(size, size)) {
+                      using (Graphics g = Graphics.FromImage(screen)) {
+                          g.Clear(Color.Lime);
+                          IntPtr dc = g.GetHdc();
+                          try {
+                              if (!DrawIconEx(dc, 0, 0, cursor, size, size, 0, IntPtr.Zero, 3))
+                                  throw new Exception("Could not draw Windows cursor");
+                          } finally { g.ReleaseHdc(dc); }
+                      }
+                      Color corner = screen.GetPixel(0, 0);
+                      Color middle = screen.GetPixel(size/2, size/2);
+                      if (corner.G != 255 || corner.R != 0 || middle.R < 90 || middle.R > 165 || middle.G < 90 || middle.G > 165)
+                          throw new Exception("Unexpected PNG composite: " + corner + ", " + middle);
+                  }
+              }
           }
           '@
           foreach ($count in 1, 36) {
@@ -52,9 +70,39 @@ jobs:
               foreach ($bitmap in $frames) { $bitmap.Dispose() }
             }
           }
+          $file = Join-Path $env:RUNNER_TEMP 'transparent.png'
+          $sample = New-Object Drawing.Bitmap 32,16
+          $g = [Drawing.Graphics]::FromImage($sample)
+          $g.Clear([Drawing.Color]::Transparent)
+          $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(128,255,0,0))
+          $g.FillRectangle($brush, 8, 2, 16, 12)
+          $g.Dispose()
+          $brush.Dispose()
+          $sample.Save($file, [Drawing.Imaging.ImageFormat]::Png)
+          $sample.Dispose()
+          $png = $pointer.GetMethod('LoadPng', $flags).Invoke($null, @($file))
+          Remove-Item $file
+          foreach ($count in 1, 120) {
+            $frames = $pointer.GetMethod('RenderPng', $flags).Invoke($null, @($png, 32, $count))
+            try {
+              $applyArgs[0] = $frames
+              $applyArgs[1] = 1
+              $pointer.GetMethod('Apply', $flags).Invoke($null, $applyArgs)
+              $cursor = [NativeCursorTest]::LoadCursor([IntPtr]::Zero, [IntPtr]32512)
+              [NativeCursorTest]::CheckTransparency($cursor, $frames[0].Width)
+              if ($count -gt 1) {
+                $frame = [NativeCursorTest]::GetCursorFrameInfo($cursor, 0, 119, [ref]$rate, [ref]$steps)
+                if ($frame -eq [IntPtr]::Zero -or $rate -ne 1 -or $steps -ne 120) { throw "PNG animation timing" }
+              }
+            } finally {
+              $pointer.GetMethod('Restore', $flags).Invoke($null, @())
+              foreach ($bitmap in $frames) { $bitmap.Dispose() }
+            }
+          }
+          $png.Dispose()
       - name: Publish executable
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME AnyCursor.exe --verify-tag --title "Any Cursor $env:GITHUB_REF_NAME" --notes "Скачайте AnyCursor.exe, введите символ и нажмите «Применить». Кнопка «Вернуть стрелку» восстанавливает сохранённую схему Windows."
+          gh release create $env:GITHUB_REF_NAME AnyCursor.exe --verify-tag --title "Any Cursor $env:GITHUB_REF_NAME" --notes "Скачайте AnyCursor.exe, введите символ или откройте PNG с прозрачным фоном и нажмите «Применить». Кнопка «Вернуть стрелку» восстанавливает сохранённую схему Windows."

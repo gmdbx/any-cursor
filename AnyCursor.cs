@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -34,32 +35,72 @@ internal static class Pointer
             float stroke = Math.Max(2, size / 16f);
             float span = Math.Max(bounds.Width, bounds.Height);
             float scale = (size - (outlined ? stroke : 0) - 2) / span;
-            // Keep the glyph at the same scale while leaving room for its rotating corners.
-            int canvas = count == 1 ? size : (int)Math.Ceiling(size * Math.Sqrt(2));
-            Bitmap[] frames = new Bitmap[count];
-            for (int i = 0; i < count; i++)
-            {
-                frames[i] = new Bitmap(canvas, canvas);
-                using (Graphics g = Graphics.FromImage(frames[i]))
+            return RenderFrames(size, count, delegate(Graphics g) {
+                g.ScaleTransform(scale, scale);
+                g.TranslateTransform(-bounds.Left - bounds.Width / 2, -bounds.Top - bounds.Height / 2);
+                if (outlined)
                 {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TranslateTransform(canvas / 2f, canvas / 2f);
-                    g.RotateTransform(360f * i / count);
-                    g.ScaleTransform(scale, scale);
-                    g.TranslateTransform(-bounds.Left - bounds.Width / 2, -bounds.Top - bounds.Height / 2);
-                    if (outlined)
+                    using (Pen scaledPen = new Pen(edge, stroke / scale))
                     {
-                        using (Pen scaledPen = new Pen(edge, stroke / scale))
-                        {
-                            scaledPen.LineJoin = LineJoin.Round;
-                            g.DrawPath(scaledPen, path);
-                        }
+                        scaledPen.LineJoin = LineJoin.Round;
+                        g.DrawPath(scaledPen, path);
                     }
-                    g.FillPath(brush, path);
                 }
-            }
-            return frames;
+                g.FillPath(brush, path);
+            });
         }
+    }
+
+    internal static Bitmap LoadPng(string file)
+    {
+        using (Image image = Image.FromFile(file))
+        {
+            if (image.RawFormat.Guid != ImageFormat.Png.Guid)
+                throw new ArgumentException("Выберите изображение в формате PNG.");
+            // Keep only the resolution needed at the largest supported cursor size.
+            float scale = Math.Min(1f, 136f / Math.Max(image.Width, image.Height));
+            int width = Math.Max(1, (int)Math.Round(image.Width * scale));
+            int height = Math.Max(1, (int)Math.Round(image.Height * scale));
+            Bitmap source = new Bitmap(width, height);
+            using (Graphics g = Graphics.FromImage(source))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(image, new Rectangle(0, 0, width, height), 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
+            }
+            return source;
+        }
+    }
+
+    internal static Bitmap[] RenderPng(Bitmap image, int size, int count)
+    {
+        float scale = (float)size / Math.Max(image.Width, image.Height);
+        float width = image.Width * scale;
+        float height = image.Height * scale;
+        return RenderFrames(size, count, delegate(Graphics g) {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(image, new RectangleF(-width / 2, -height / 2, width, height),
+                        new RectangleF(0, 0, image.Width, image.Height), GraphicsUnit.Pixel);
+        });
+    }
+
+    private static Bitmap[] RenderFrames(int size, int count, Action<Graphics> draw)
+    {
+        int canvas = count == 1 ? size : (int)Math.Ceiling(size * Math.Sqrt(2));
+        Bitmap[] frames = new Bitmap[count];
+        for (int i = 0; i < count; i++)
+        {
+            frames[i] = new Bitmap(canvas, canvas);
+            using (Graphics g = Graphics.FromImage(frames[i]))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TranslateTransform(canvas / 2f, canvas / 2f);
+                g.RotateTransform(360f * i / count);
+                draw(g);
+            }
+        }
+        return frames;
     }
 
     // CUR directory followed by one 32-bit DIB with a bottom-up alpha channel and AND mask.
@@ -77,13 +118,19 @@ internal static class Pointer
             w.Write(40 + n * n * 4 + mask.Length); w.Write(22);
             w.Write(40); w.Write(n); w.Write(n * 2); w.Write((ushort)1); w.Write((ushort)32);
             w.Write(new byte[24]);
-            for (int row = 0; row < n; row++)
-                for (int x = 0; x < n; x++)
+            BitmapData data = bitmap.LockBits(new Rectangle(0, 0, n, n), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                byte[] pixels = new byte[n * 4];
+                for (int row = 0; row < n; row++)
                 {
-                    Color pixel = bitmap.GetPixel(x, n - 1 - row);
-                    w.Write(pixel.ToArgb());
-                    if (pixel.A == 0) mask[row * stride + x / 8] |= (byte)(128 >> (x % 8));
+                    Marshal.Copy(IntPtr.Add(data.Scan0, (n - 1 - row) * data.Stride), pixels, 0, pixels.Length);
+                    w.Write(pixels);
+                    for (int x = 0; x < n; x++)
+                        if (pixels[4 * x + 3] == 0) mask[row * stride + x / 8] |= (byte)(128 >> (x % 8));
                 }
+            }
+            finally { bitmap.UnlockBits(data); }
             w.Write(mask);
             return stream.ToArray();
         }
@@ -160,16 +207,23 @@ internal sealed class MainWindow : Form
     private readonly Stopwatch clock = new Stopwatch();
     private Bitmap[] frames = new Bitmap[0];
     private int ticks;
+    private Bitmap png;
+    private readonly Button useSymbol = new Button { Text = "К символу" };
 
     internal MainWindow()
     {
         Text = "Any Cursor";
         Font = new Font("Segoe UI", 10);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(530, 360);
+        ClientSize = new Size(530, 405);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
+        Button open = new Button { Text = "Открыть PNG…" };
+        Place(open, 20, 267, 155);
+        Place(useSymbol, 185, 267, 125);
+        open.Click += delegate { ChoosePng(); };
+        useSymbol.Click += delegate { png.Dispose(); png = null; RefreshPreview(); };
         Field("Символ", symbol, 20);
         Field("Размер, пикс.", size, 60);
         Field("Цвет символа", fill, 100);
@@ -183,10 +237,10 @@ internal sealed class MainWindow : Form
         preview.SizeMode = PictureBoxSizeMode.CenterImage;
         Controls.Add(preview);
         apply.Text = "Применить";
-        Place(apply, 20, 272, 160);
+        Place(apply, 20, 316, 160);
         Button restore = new Button { Text = "Вернуть стрелку" };
-        Place(restore, 192, 272, 195);
-        status.SetBounds(20, 313, 490, 44);
+        Place(restore, 192, 316, 195);
+        status.SetBounds(20, 355, 490, 44);
         Controls.Add(status);
         SetSwatch(fill, Color.Black);
         SetSwatch(edge, Color.White);
@@ -209,7 +263,7 @@ internal sealed class MainWindow : Form
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
             if (active && !ResetPointer() && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
         };
-        FormClosed += delegate { timer.Dispose(); ClearFrames(); };
+        FormClosed += delegate { timer.Dispose(); ClearFrames(); if (png != null) png.Dispose(); };
         AcceptButton = apply;
         symbol.Text = "★";
         symbol.SelectAll();
@@ -236,6 +290,22 @@ internal sealed class MainWindow : Form
         button.Text = "#" + (color.ToArgb() & 0xFFFFFF).ToString("X6");
     }
 
+    private void ChoosePng()
+    {
+        using (OpenFileDialog dialog = new OpenFileDialog { Filter = "Изображение PNG (*.png)|*.png", Title = "Выберите PNG для курсора" })
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            try
+            {
+                Bitmap next = Pointer.LoadPng(dialog.FileName);
+                if (png != null) png.Dispose();
+                png = next;
+            }
+            catch (Exception ex) { status.Text = "Не удалось открыть PNG. " + ex.Message; return; }
+            RefreshPreview();
+        }
+    }
+
     private void ChooseColor(Button button)
     {
         using (ColorDialog dialog = new ColorDialog { Color = button.BackColor, FullOpen = true })
@@ -258,14 +328,17 @@ internal sealed class MainWindow : Form
         timer.Stop();
         ClearFrames();
         speed.Enabled = rotate.Checked;
-        edge.Enabled = outline.Checked;
+        useSymbol.Enabled = png != null;
+        fill.Enabled = outline.Enabled = symbol.Enabled = png == null;
+        edge.Enabled = outline.Enabled && outline.Checked;
         try
         {
             // ANI frame durations are measured in sixtieths of a second.
             double period = 3600.0 / (int)speed.Value;
-            ticks = Math.Max(1, (int)Math.Round(period / 36));
+            ticks = Math.Max(1, (int)Math.Ceiling(period / 180));
             int count = rotate.Checked ? (int)Math.Round(period / ticks) : 1;
-            frames = Pointer.Render(symbol.Text, (int)size.Value, fill.BackColor, outline.Checked, edge.BackColor, count);
+            frames = png != null ? Pointer.RenderPng(png, (int)size.Value, count) :
+                Pointer.Render(symbol.Text, (int)size.Value, fill.BackColor, outline.Checked, edge.BackColor, count);
             preview.Image = frames[0];
             clock.Restart();
             if (count > 1) timer.Start();
