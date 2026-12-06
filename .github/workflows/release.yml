@@ -1,0 +1,33 @@
+name: Release Windows executable
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AnyCursor.exe
+        shell: cmd
+        run: build.cmd
+      - name: Test symbol cursor and restore Windows scheme
+        shell: powershell
+        run: |
+          $assembly = [Reflection.Assembly]::LoadFile((Resolve-Path AnyCursor.exe))
+          $pointer = $assembly.GetType('Pointer')
+          $flags = [Reflection.BindingFlags]'Static,NonPublic'
+          $bitmap = $pointer.GetMethod('Render', $flags).Invoke($null, @([string][char]0x2605))
+          try {
+            $pointer.GetMethod('Apply', $flags).Invoke($null, @($bitmap))
+          } finally {
+            $pointer.GetMethod('Restore', $flags).Invoke($null, @())
+            $bitmap.Dispose()
+          }
+      - name: Publish executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME AnyCursor.exe --verify-tag --title "Any Cursor $env:GITHUB_REF_NAME" --notes "Скачайте AnyCursor.exe, введите символ и нажмите «Применить». Кнопка «Вернуть стрелку» восстанавливает сохранённую схему Windows."
