@@ -30,11 +30,12 @@ jobs:
               [DllImport("user32.dll")] public static extern IntPtr GetCursorFrameInfo(IntPtr cursor, int reserved, int step, out int rate, out int steps);
               [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int w, int h, int frame, IntPtr brush, int flags);
               public static void CheckTransparency(IntPtr cursor, int size) {
-                  using (Bitmap screen = new Bitmap(size, size)) {
+                  using (Bitmap screen = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
                       using (Graphics g = Graphics.FromImage(screen)) {
-                          g.Clear(Color.Lime);
+
                           IntPtr dc = g.GetHdc();
                           try {
+                              using (Graphics target = Graphics.FromHdc(dc)) target.Clear(Color.Lime);
                               if (!DrawIconEx(dc, 0, 0, cursor, size, size, 0, IntPtr.Zero, 3))
                                   throw new Exception("Could not draw Windows cursor");
                           } finally { g.ReleaseHdc(dc); }
@@ -80,7 +81,7 @@ jobs:
           $brush.Dispose()
           $sample.Save($file, [Drawing.Imaging.ImageFormat]::Png)
           $sample.Dispose()
-          $png = $pointer.GetMethod('LoadPng', $flags).Invoke($null, @($file))
+          $png = $pointer.GetMethod('LoadPng', $flags).Invoke($null, @($file.psobject.BaseObject))
           Remove-Item $file
           foreach ($count in 1, 120) {
             $frames = $pointer.GetMethod('RenderPng', $flags).Invoke($null, @($png, 32, $count))
