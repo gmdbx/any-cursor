@@ -20,12 +20,37 @@ jobs:
           $assembly = [Reflection.Assembly]::LoadFile((Resolve-Path AnyCursor.exe))
           $pointer = $assembly.GetType('Pointer')
           $flags = [Reflection.BindingFlags]'Static,NonPublic'
-          $bitmap = $pointer.GetMethod('Render', $flags).Invoke($null, @([string][char]0x2605))
-          try {
-            $pointer.GetMethod('Apply', $flags).Invoke($null, @($bitmap))
-          } finally {
-            $pointer.GetMethod('Restore', $flags).Invoke($null, @())
-            $bitmap.Dispose()
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class NativeCursorTest {
+              [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr instance, IntPtr id);
+              [DllImport("user32.dll")] public static extern IntPtr GetCursorFrameInfo(IntPtr cursor, int reserved, int step, out int rate, out int steps);
+          }
+          '@
+          foreach ($count in 1, 36) {
+            $outlined = $count -gt 1
+            $size = if ($outlined) { 96 } else { 12 }
+            $argsForRender = @('+', $size, [Drawing.Color]::Red, $outlined, [Drawing.Color]::Blue, $count)
+            $frames = $pointer.GetMethod('Render', $flags).Invoke($null, $argsForRender)
+            try {
+              $applyArgs = New-Object 'object[]' 2
+              $applyArgs[0] = $frames
+              $applyArgs[1] = 3
+              $pointer.GetMethod('Apply', $flags).Invoke($null, $applyArgs)
+              if ($outlined) {
+                $cursor = [NativeCursorTest]::LoadCursor([IntPtr]::Zero, [IntPtr]32512)
+                $rate = $steps = 0
+                $frame = [NativeCursorTest]::GetCursorFrameInfo($cursor, 0, 1, [ref]$rate, [ref]$steps)
+                if ($frame -eq [IntPtr]::Zero -or $rate -ne 3 -or $steps -ne $count) {
+                  throw "Unexpected Windows cursor animation: steps=$steps, rate=$rate"
+                }
+              }
+            } finally {
+              $pointer.GetMethod('Restore', $flags).Invoke($null, @())
+              foreach ($bitmap in $frames) { $bitmap.Dispose() }
+            }
           }
       - name: Publish executable
         shell: pwsh
